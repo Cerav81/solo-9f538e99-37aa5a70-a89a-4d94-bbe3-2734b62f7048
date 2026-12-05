@@ -65,15 +65,21 @@ def api_write():
 @app.post("/api/migrate")
 def api_migrate():
     payload = request.get_json(silent=True) or {}
-    try:
-        threshold = _as_int(payload.get("threshold"), "threshold")
-    except ValueError as exc:
-        return _json_error(str(exc))
-    if not 0 <= threshold <= 255:
-        return _json_error("最小擦除次数差应在 0–255 之间。")
-    result = engine.migrate(threshold)
-    status = 200 if result["ok"] else 409
-    return jsonify(result), status
+    raw_threshold = payload.get("threshold")
+    if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, int):
+        return jsonify(
+            {
+                "ok": False,
+                "status": "invalid_settings",
+                "error": "字段 threshold 必须是整数。",
+            }
+        ), 400
+    # 设置随搬移一起提交：threshold 与 fault（可选）都按调用者提供的快照执行。
+    result = engine.migrate(raw_threshold, payload.get("fault"))
+    if not result.get("ok"):
+        status = 400 if result.get("status") == "invalid_settings" else 409
+        return jsonify(result), status
+    return jsonify(result), 200
 
 
 @app.post("/api/fault")

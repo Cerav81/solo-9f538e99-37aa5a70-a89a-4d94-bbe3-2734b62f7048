@@ -327,13 +327,78 @@ class WearLevelEngine:
             return {"ok": True, "fault": dict(self.fault)}
 
     # ------------------------------------------------------------------ 搬移
-    def migrate(self, threshold: int) -> dict[str, Any]:
+    def _migration_settings(
+        self, threshold: Any, fault: dict[str, Any] | None
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """校验并冻结本次搬移使用的设置。
+
+        校验只读当前状态，不写入 ``last_threshold`` / ``fault``；任一设置非法时
+        返回错误，调用方必须在改动块、映射或擦除次数之前退出。
+        """
+        if (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, int)
+            or not 0 <= threshold <= 255
+        ):
+            return None, {
+                "ok": False,
+                "status": "invalid_settings",
+                "error": "最小擦除次数差应在 0–255 之间。",
+            }
+
+        if fault is None:
+            settings = {
+                "enabled": bool(self.fault["enabled"]),
+                "at_page": int(self.fault["at_page"]),
+            }
+        else:
+            if not isinstance(fault, dict):
+                return None, {
+                    "ok": False,
+                    "status": "invalid_settings",
+                    "error": "字段 fault 必须是对象。",
+                }
+            enabled = fault.get("enabled", self.fault["enabled"])
+            if not isinstance(enabled, bool):
+                return None, {
+                    "ok": False,
+                    "status": "invalid_settings",
+                    "error": "字段 fault.enabled 必须是布尔值。",
+                }
+            raw_page = fault.get("at_page", self.fault["at_page"])
+            if (
+                isinstance(raw_page, bool)
+                or not isinstance(raw_page, int)
+                or not 1 <= raw_page <= BLOCK_SIZE
+            ):
+                return None, {
+                    "ok": False,
+                    "status": "invalid_settings",
+                    "error": f"故障页序号必须在 1–{BLOCK_SIZE} 之间。",
+                }
+            settings = {"enabled": enabled, "at_page": raw_page}
+        return settings, None
+
+    def migrate(
+        self, threshold: int, fault: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """执行一次“搬齐 → 切换映射 → 擦空源块”的原子操作。
+
+        ``threshold`` 与 ``fault`` 是本次搬移的设置快照：页面点击时的值随请求
+        一起提交，因此晚到的设置请求不会改变已经开始的搬移。未传 ``fault`` 时
+        沿用引擎当前设置。
 
         失败时把暂存页全部丢弃；源块映射、数据、擦除次数、目标块状态均不变。
         """
         with self.lock:
+            settings, error = self._migration_settings(threshold, fault)
+            if error:
+                return error
+
+            # 设置校验通过后才更新设置状态；此后的失败（无合格组合/搬页失败）
+            # 只影响本次结果，不会改块、映射或擦除次数以外的设置。
             self.last_threshold = threshold
+            self.fault = dict(settings)
             pairs = self.eligible_pairs(threshold)
             if not pairs:
                 return {
@@ -346,8 +411,10 @@ class WearLevelEngine:
             source: Block = pair["source"]
             target: Block = pair["target"]
             valid = source.valid_pages()
-            fault_enabled = self.fault["enabled"]
-            fault_at = min(self.fault["at_page"], len(valid))
+            fault_enabled = settings["enabled"]
+            # 故障只在实际搬到该序号时触发；有效页数不足时该故障页不会被搬到，
+            # 本次搬移照常完成（阈值、开关与页序仍按点击时的快照执行）。
+            fault_at = settings["at_page"]
             staged: list[int] = []
             moves: list[dict[str, Any]] = []
 
@@ -424,11 +491,18 @@ class WearLevelEngine:
                 "target_erase": target.erase_count,
                 "target_spare": target.free_count(),
                 "fault": False,
+                "fault_at_page": fault_at if fault_enabled else None,
                 "moves": moves,
             }
             self.last_migration = result
             self.total_moved += len(moves)
-            self._log("冷数据搬移", "success", result["message"])
+            detail = result["message"]
+            if fault_enabled:
+                detail += (
+                    f" 本次故障设置：第 {fault_at} 页失败，但源块只有 {len(valid)} 个"
+                    "有效页，故障页未被搬到，因此未触发。"
+                )
+            self._log("冷数据搬移", "success", detail)
             return result
 
     def _new_write_seq(self) -> int:

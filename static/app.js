@@ -88,12 +88,72 @@ function renderEvents(events) {
   ).join("") || `<li class="meta">暂无事件</li>`;
 }
 
-function renderFault(fault) {
+function renderFault(fault, force) {
+  // 服务端确认值只在“没有未提交编辑”或显式强制时写回输入框，
+  // 避免迟到的回包覆盖用户等待期间改的值（这些值留到下一次执行）。
+  const toggle = document.getElementById("faultToggle");
+  const pageInput = document.getElementById("faultPage");
+  const dirty = faultInputsDirty();
+  if (force || !dirty) {
+    toggle.checked = fault.enabled;
+    pageInput.value = fault.at_page;
+    toggle.dataset.touched = "";
+    pageInput.dataset.touched = "";
+  }
+  renderFaultBadge();
+}
+
+function renderFaultBadge() {
   const badge = document.getElementById("faultBadge");
-  document.getElementById("faultToggle").checked = fault.enabled;
-  document.getElementById("faultPage").value = fault.at_page;
-  badge.textContent = fault.enabled ? `故障启用：第 ${fault.at_page} 页失败` : "故障未启用";
-  badge.className = "fault-badge" + (fault.enabled ? " on" : "");
+  const enabled = document.getElementById("faultToggle").checked;
+  const atPage = Number(document.getElementById("faultPage").value) || 2;
+  const pending = faultInputsDirty() ? "（待下次搬移生效）" : "";
+  badge.textContent = enabled
+    ? `故障启用：第 ${atPage} 页失败${pending}`
+    : `故障未启用${pending}`;
+  badge.className = "fault-badge" + (enabled ? " on" : "");
+}
+
+function faultInputsDirty() {
+  return document.getElementById("faultToggle").dataset.touched === "1"
+    || document.getElementById("faultPage").dataset.touched === "1";
+}
+
+const editRev = { threshold: 0, fault: 0 };
+
+function migrateSettings() {
+  // 点击时的设置快照：阈值、故障开关与页序随搬移请求一起提交，
+  // 不依赖先前设置请求是否已经到达服务端。
+  return {
+    threshold: Number(document.getElementById("threshold").value),
+    fault: {
+      enabled: document.getElementById("faultToggle").checked,
+      at_page: Number(document.getElementById("faultPage").value) || 2,
+    },
+  };
+}
+
+function markSettingsTouched(selector) {
+  document.getElementById(selector).dataset.touched = "1";
+  if (selector === "threshold") {
+    editRev.threshold += 1;
+    document.getElementById("migrateResult").textContent = "";
+  } else {
+    editRev.fault += 1;
+    renderFaultBadge();
+  }
+}
+
+function confirmSettings(revAtClick) {
+  // 只有等待期间没有再编辑，才把点击时的快照算作“已确认”；否则保留输入，
+  // 留到下一次执行。
+  if (editRev.threshold === revAtClick.threshold) {
+    document.getElementById("threshold").dataset.touched = "";
+  }
+  if (editRev.fault === revAtClick.fault) {
+    document.getElementById("faultToggle").dataset.touched = "";
+    document.getElementById("faultPage").dataset.touched = "";
+  }
 }
 
 function renderMigration(m) {
@@ -103,15 +163,20 @@ function renderMigration(m) {
 }
 
 let state = null;
+let refreshing = 0;
 
 async function refresh() {
+  const ticket = ++refreshing;
   const res = await fetch("/api/state");
-  state = await res.json();
+  const data = await res.json();
+  if (ticket !== refreshing) return; // 只看最新一次状态，旧回包不覆盖新结果
+  state = data;
   renderStats(state.stats);
   renderBlocks(state.blocks, state.block_size);
   renderLogical(state.logical_pages);
   renderEvents(state.events);
-  renderFault(state.fault);
+  if (!faultInputsDirty()) renderFault(state.fault, true);
+  else renderFault(state.fault);
   if (!document.getElementById("threshold").dataset.touched) {
     document.getElementById("threshold").value = state.threshold;
   }
@@ -122,42 +187,100 @@ async function refresh() {
   }
 }
 
-document.getElementById("threshold").addEventListener("input", (e) => {
-  e.target.dataset.touched = "1";
+document.getElementById("threshold").addEventListener("input", () => {
+  markSettingsTouched("threshold");
 });
 document.getElementById("lpn").addEventListener("input", (e) => {
   e.target.dataset.touched = "1";
 });
 document.getElementById("faultPage").addEventListener("input", () => {
+  markSettingsTouched("faultPage");
+});
+document.getElementById("faultPage").addEventListener("change", () => {
   syncFault();
 });
 document.getElementById("faultToggle").addEventListener("change", () => {
+  markSettingsTouched("faultToggle");
   syncFault();
 });
 
 async function syncFault() {
+  const revAtClick = editRev.fault;
   const enabled = document.getElementById("faultToggle").checked;
-  const atPage = Number(document.getElementById("faultPage").value) || 2;
+  const rawPage = document.getElementById("faultPage").value;
+  const atPage = Number(rawPage);
+  if (!Number.isInteger(atPage) || atPage < 1 || atPage > 8) {
+    // 先在前端拦住非法页序，回包不会到达，输入原样保留。
+    setResult(
+      document.getElementById("migrateResult"),
+      `设置未生效：故障页序号必须在 1–8 之间，已保留输入。块、映射和擦除次数均未改动。`,
+      "err",
+    );
+    renderFaultBadge();
+    return;
+  }
   const { data } = await jpost("/api/fault", { enabled, at_page: atPage });
-  if (!data.ok) alert(data.error);
+  if (!data.ok) {
+    // 设置被拒：页面说明原因并保留输入，块/映射/擦除次数均不受影响。
+    setResult(
+      document.getElementById("migrateResult"),
+      `设置未生效：${data.error} 已保留输入；修正后再次调整，或直接执行搬移（设置会随搬移提交）。`,
+      "err",
+    );
+    renderFaultBadge();
+    return;
+  }
+  if (editRev.fault !== revAtClick) {
+    // 等待期间又改了值：迟到的回包不回写输入，新值留到下一次执行。
+    renderFaultBadge();
+    return;
+  }
+  renderFault(data.fault, true);
+}
+
+async function runMigration(prefix) {
+  const revAtClick = { ...editRev };
+  const settings = migrateSettings();
+  const { data } = await jpost("/api/migrate", settings);
+  const kind = data.ok ? "ok" : data.status === "none" ? "warn" : "err";
+  const shown = data.error || data.message;
+  setResult(document.getElementById("migrateResult"), prefix + shown, kind);
+  // 设置被拒时保留全部输入，修正后可原样重试；其余结果说明设置已按快照受理。
+  if (data.status !== "invalid_settings") confirmSettings(revAtClick);
+  else renderFaultBadge();
   await refresh();
 }
 
-document.getElementById("migrateBtn").addEventListener("click", async () => {
-  const threshold = Number(document.getElementById("threshold").value);
-  const { data } = await jpost("/api/migrate", { threshold });
-  const kind = data.ok ? "ok" : data.status === "none" ? "warn" : "err";
-  setResult(document.getElementById("migrateResult"), data.message || data.error, kind);
-  await refresh();
+document.getElementById("migrateBtn").addEventListener("click", () => {
+  document.getElementById("migrateBtn").disabled = true;
+  runMigration("").finally(() => {
+    document.getElementById("migrateBtn").disabled = false;
+  });
 });
 
-document.getElementById("retryBtn").addEventListener("click", async () => {
-  const threshold = Number(document.getElementById("threshold").value);
-  await jpost("/api/fault", { enabled: false, at_page: Number(document.getElementById("faultPage").value) || 2 });
-  const { data } = await jpost("/api/migrate", { threshold });
-  const kind = data.ok ? "ok" : data.status === "none" ? "warn" : "err";
-  setResult(document.getElementById("migrateResult"), (data.ok ? "已解除故障并重试：\n" : "重试：") + (data.message || data.error), kind);
-  await refresh();
+document.getElementById("retryBtn").addEventListener("click", () => {
+  const revAtClick = { ...editRev };
+  const settings = migrateSettings();
+  // 重试同样把“解除故障”与本次搬移一起提交，不依赖设置回包先后。
+  settings.fault.enabled = false;
+  document.getElementById("retryBtn").disabled = true;
+  const prefix = "已解除故障并重试：\n";
+  jpost("/api/migrate", settings)
+    .then(({ data }) => {
+      const kind = data.ok ? "ok" : data.status === "none" ? "warn" : "err";
+      const shown = data.error || data.message;
+      setResult(document.getElementById("migrateResult"), prefix + shown, kind);
+      if (data.ok && editRev.fault === revAtClick.fault) {
+        // 解除故障已随搬移提交成功；若等待期间未再编辑，才回写开关。
+        document.getElementById("faultToggle").checked = false;
+        document.getElementById("faultToggle").dataset.touched = "";
+      }
+      renderFaultBadge();
+      return refresh();
+    })
+    .finally(() => {
+      document.getElementById("retryBtn").disabled = false;
+    });
 });
 
 document.getElementById("readBtn").addEventListener("click", async () => {

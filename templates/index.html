@@ -34,7 +34,7 @@
         <input id="faultPage" type="number" min="1" max="{{ block_size }}" value="2" class="narrow">
         <span>页</span>
       </div>
-      <p class="hint">故障启用后，执行搬移只做暂存；中途失败会丢弃暂存页，原映射/数据/擦除次数不变。再解除故障、点“解除故障并重试”即可。</p>
+      <p class="hint">故障启用后，执行搬移只做暂存；中途失败会丢弃暂存页，原映射/数据/擦除次数不变。故障只在实际搬到第 N 个有效页时触发；源块有效页数不足 N 时照常搬完。阈值与故障设置随搬移一起提交，等待期间修改的值留到下一次执行。再解除故障、点“解除故障并重试”即可。</p>
       <div class="row">
         <button id="retryBtn" class="secondary">解除故障并重试</button>
       </div>

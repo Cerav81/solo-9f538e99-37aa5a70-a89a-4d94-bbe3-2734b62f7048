@@ -17,8 +17,11 @@ class WearLevelFlowTest(unittest.TestCase):
     def block(self, state, bid):
         return next(b for b in state["blocks"] if b["id"] == bid)
 
-    def migrate(self, threshold=20):
-        res = self.client.post("/api/migrate", json={"threshold": threshold})
+    def migrate(self, threshold=20, fault=None):
+        body = {"threshold": threshold}
+        if fault is not None:
+            body["fault"] = fault
+        res = self.client.post("/api/migrate", json=body)
         return res.status_code, res.get_json()
 
     def read(self, lpn):
@@ -223,6 +226,155 @@ class WearLevelFlowTest(unittest.TestCase):
         html = self.client.get("/").get_data(as_text=True)
         for expected in ("静态磨损均衡演练", "最小擦除次数差", "解除故障并重试"):
             self.assertIn(expected, html)
+
+    # ------------------------------------------------ 设置随搬移原子提交 / 快照
+    def test_fault_snapshot_wins_over_late_fault_setting(self):
+        # 页面点击时故障为开（快照随 /api/migrate 提交）；设置请求在回包之后才
+        # 到达，此时事务已结束，晚到的值不能改写成“未启用 + 搬移成功”。
+        self.client.post("/api/fault", json={"enabled": False, "at_page": 2})
+        source_before = self.block(self.state(), "B00")
+        code, result = self.migrate(20, {"enabled": True, "at_page": 3})
+        self.assertEqual(code, 409)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["fail_page"], 3)
+        # 晚到的设置请求照常生效于“下一次”搬移，但本次源块必须保持原状。
+        late = self.client.post(
+            "/api/fault", json={"enabled": False, "at_page": 3}
+        ).get_json()
+        self.assertTrue(late["ok"])
+        mid = self.state()
+        self.assertEqual(self.block(mid, "B00")["erase"], source_before["erase"])
+        self.assertEqual(self.block(mid, "B00")["valid"], 6)
+        self.assertEqual(
+            sum(1 for p in self.block(mid, "B06")["pages"] if p["state"] == "staged"), 0
+        )
+        self.assertEqual(mid["fault"], {"enabled": False, "at_page": 3})
+
+    def test_migrate_applies_supplied_fault_settings_atomically(self):
+        # 只发搬移请求（带故障快照），不先调用 /api/fault：故障必须照样生效。
+        source_before = self.block(self.state(), "B00")
+        code, failed = self.migrate(20, {"enabled": True, "at_page": 1})
+        self.assertEqual(code, 409)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["attempted"], 0)
+        self.assertEqual(failed["fail_page"], 1)
+        state = self.state()
+        self.assertTrue(state["fault"]["enabled"])
+        self.assertEqual(state["fault"]["at_page"], 1)
+        self.assertEqual(self.block(state, "B00")["erase"], source_before["erase"])
+        self.assertEqual(self.block(state, "B00")["valid"], 6)
+        self.assertEqual(self.block(state, "B06")["free"], 8)
+
+    def test_fault_page_beyond_valid_count_does_not_trigger(self):
+        # 先搬走 B00，让 B01（3 个有效页、擦除 13）成为擦除次数最低的源块。
+        self.assertEqual(self.migrate(20)[0], 200)
+        source_before = self.block(self.state(), "B01")
+        self.assertEqual(source_before["valid"], 3)
+        # 故障设在第 8 页，但 B01 只搬 3 页：故障页不会被搬到，应照常成功。
+        code, result = self.migrate(20, {"enabled": True, "at_page": 8})
+        self.assertEqual(code, 200)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["source"], "B01")
+        self.assertEqual(result["pages_moved"], 3)
+        state = self.state()
+        b01 = self.block(state, "B01")
+        self.assertEqual(b01["erase"], source_before["erase"] + 1)
+        self.assertEqual(b01["valid"], 0)
+        self.assertEqual(b01["pool"], "normal")
+        target = result["target"]
+        self.assertEqual(self.block(state, target)["valid"], 3)
+        for page in source_before["pages"]:
+            if page["state"] == "valid":
+                self.assertEqual(self.read(page["lpn"])["block"], target)
+        self.assertTrue(state["fault"]["enabled"])
+        self.assertEqual(state["fault"]["at_page"], 8)
+
+    def test_invalid_settings_rejected_before_any_mutation(self):
+        before = self.state()
+        cases = [
+            ({"threshold": 300}, "threshold"),
+            ({"threshold": "abc"}, "threshold"),
+            ({"threshold": 20, "fault": {"enabled": True, "at_page": 0}}, "at_page"),
+            ({"threshold": 20, "fault": {"enabled": True, "at_page": 9}}, "at_page"),
+            ({"threshold": 20, "fault": {"enabled": "yes", "at_page": 2}}, "enabled"),
+            ({"threshold": 20, "fault": {"enabled": True, "at_page": "x"}}, "at_page"),
+        ]
+        for body, field in cases:
+            res = self.client.post("/api/migrate", json=body)
+            self.assertEqual(res.status_code, 400, body)
+            payload = res.get_json()
+            self.assertEqual(payload["status"], "invalid_settings")
+            self.assertIn("error", payload)
+        after = self.state()
+        for bid in (b["id"] for b in before["blocks"]):
+            self.assertEqual(self.block(before, bid)["erase"], self.block(after, bid)["erase"])
+            self.assertEqual(self.block(before, bid)["valid"], self.block(after, bid)["valid"])
+            self.assertEqual(self.block(before, bid)["pool"], self.block(after, bid)["pool"])
+        self.assertEqual(before["stats"]["total_erase"], after["stats"]["total_erase"])
+        self.assertEqual(before["stats"]["total_moved"], after["stats"]["total_moved"])
+        self.assertEqual(after["fault"], before["fault"])
+        self.assertEqual(after["threshold"], before["threshold"])
+
+    def test_rejected_settings_can_be_retried_with_same_values(self):
+        # 设置被拒后，修正页序/阈值即可用同一路径重试，源块完好。
+        self.client.post("/api/migrate", json={"threshold": 20, "fault": {"enabled": True, "at_page": 99}})
+        code, result = self.migrate(20, {"enabled": False, "at_page": 2})
+        self.assertEqual(code, 200)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["source"], "B00")
+
+    def test_concurrent_late_fault_request_cannot_interleave_with_migration(self):
+        # 模拟“搬移已被受理、设置请求晚到”：设置请求在搬移事务（持锁）期间到达，
+        # 只能排在事务之后生效，不能改本次已经按快照执行的故障页序。
+        import threading
+
+        import wearlevel
+
+        inside = threading.Event()
+        original_pairs = wearlevel.WearLevelEngine.eligible_pairs
+
+        def observed_pairs(engine_self, threshold):
+            inside.set()
+            return original_pairs(engine_self, threshold)
+
+        wearlevel.WearLevelEngine.eligible_pairs = observed_pairs
+        results = {}
+
+        def migrate_job():
+            with app.test_client() as client:
+                res = client.post(
+                    "/api/migrate",
+                    json={"threshold": 20, "fault": {"enabled": True, "at_page": 3}},
+                )
+                results["migrate"] = res.get_json()
+
+        def late_fault_job():
+            inside.wait()
+            with app.test_client() as client:
+                res = client.post("/api/fault", json={"enabled": False, "at_page": 2})
+                results["fault"] = res.get_json()
+
+        try:
+            t_migrate = threading.Thread(target=migrate_job)
+            t_fault = threading.Thread(target=late_fault_job)
+            t_migrate.start()
+            t_fault.start()
+            t_migrate.join()
+            t_fault.join()
+        finally:
+            wearlevel.WearLevelEngine.eligible_pairs = original_pairs
+
+        self.assertEqual(results["migrate"]["status"], "failed")
+        self.assertEqual(results["migrate"]["fail_page"], 3)
+        self.assertEqual(results["fault"]["ok"], True)
+        state = self.state()
+        # 本次搬移按快照在第 3 页失败并回滚：源块擦除次数/有效页/池角色不变
+        self.assertEqual(self.block(state, "B00")["erase"], 8)
+        self.assertEqual(self.block(state, "B00")["valid"], 6)
+        self.assertEqual(self.block(state, "B00")["pool"], "cold")
+        self.assertEqual(self.block(state, "B06")["free"], 8)
+        # 晚到的设置只为下一次生效
+        self.assertEqual(state["fault"], {"enabled": False, "at_page": 2})
 
 
 if __name__ == "__main__":
